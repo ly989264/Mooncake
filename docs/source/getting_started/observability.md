@@ -222,3 +222,63 @@ running.
 Set `MC_STORE_CLIENT_METRIC=0` to disable client metric collection. If the
 client HTTP server remains enabled while metrics are disabled, `/metrics` and
 `/metrics/summary` return HTTP 503 with `metrics not available`.
+
+## Native Batch Write Timing
+
+Each completed `Client::BatchPut` or `Client::BatchUpsert` invocation emits one
+`mc_batch_put` or `mc_batch_upsert` record. The forwarding overload does not emit a
+second record. Records are not written through glog, stderr or files; they stay in
+the process until the caller that loaded the library reads them:
+
+- `extern "C" ssize_t pd_timing_drain(char* buf, size_t cap)` copies the oldest whole
+  records into `buf`, at most `cap` bytes, and frees their slots. Each record is one
+  JSON object followed by a newline; a record is never split, so a `cap` of 640 bytes
+  or more always makes progress. It returns the number of bytes written, `0` when
+  there is nothing to read (or the records are off), and `-1` when `buf` is null. It
+  holds the ring's lock only for the copy.
+- Every minute, at the end of a `pd_timing_drain` call, an `mc_timing_stats` record
+  carries `written` (records handed out so far), `dropped`, and `queue_max`.
+- Record fields: `wall_ns` (UTC nanoseconds, read inside the call after
+  finalization), `pid`, `native_tid` (the calling thread's `gettid()`),
+  `submitted_keys`, `submitted_bytes`, four microsecond phase fields, `total_us`,
+  `timing_scope`, `status`, `complete`, and `failed_keys`.
+- Switches: nothing is kept when `MC_PD_TIMING=0`, or when `PD_DIAG_LEVEL` is
+  `1` or `2`. `PD_DIAG_LEVEL` unset, empty, `3`, or any other value means level 3.
+  There is no fallback to stderr.
+- The calling thread only formats the record and puts it into a bounded ring of
+  16384 records; a full ring drops the record and counts it. The library starts no
+  thread. Records still in the ring when the process exits are lost. After `fork()`,
+  the child starts with an empty ring and its own counters.
+
+Clocks use `steady_clock`; durations are converted directly to integer
+microseconds without rounding intermediate time points.
+
+| Field | `normal_full` | `prefer_same_node_full` |
+|-------|---------------|------------------------|
+| `phase1_start_batch_put_us` | StartBatchPut/StartBatchUpsert and buffer staging | Same caller-side boundaries |
+| `phase2_submit_transfers_us` | End of phase 1 through SubmitTransfers | Helper entry through grouping and merged transfer submission |
+| `phase3_wait_transfers_us` | WaitForTransfers and SubmitDfsWrites | WaitForTransfers on merged operations only |
+| `phase4_finalize_batch_put_us` | Native metric observation and finalization | Result propagation to original operations, SubmitDfsWrites, native metric observation, and finalization |
+
+The historical field names are shared by Put and Upsert; they do not imply
+identical work in both timing scopes. `total_us` spans the original phase-1
+start through finalization, including the caller/helper gap in the preferred-node
+path. It is an outer range, not a fifth phase. Configuration, operation creation,
+checksum computation, summary logging, and CollectResults are outside that range.
+The original native latency metric keeps its existing boundaries and placement.
+
+`status` describes the final per-key results (`ok` or `error`); an already-existing
+object is successful for Put, matching CollectResults. `complete=true` means all
+four clock ranges were measured, not that all keys succeeded. Configuration
+rejection before phase 1 emits one `status=error complete=false` record with
+`timing_scope=prefer_same_node_not_started`, `phase_status=not_started`,
+`submitted_keys` and `submitted_bytes`, and no fabricated phase/total durations. An exception escaping the call
+does not produce a completed timing record. The timing is kept in `pd_batch_write_timing.h`: each phase boundary in
+`BatchPut`, `BatchUpsert` and `BatchWriteWhenPreferSameNode` is one declaration of
+a scope object, and no function signature changes. Called without an enclosing
+`BatchPut` or `BatchUpsert` (nothing in this build does so),
+`BatchWriteWhenPreferSameNode(ops, is_upsert)` does not know the two time points
+its callers take before the call, so its record has phases 2-4, no
+`phase1_start_batch_put_us` and no `total_us` (left out, not 0), and
+`complete=false`. Apart from that, no partial-phase timing lines or
+time/log-neighbor reconstruction are used.
