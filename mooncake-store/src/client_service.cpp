@@ -3,6 +3,17 @@
 #include <boost/algorithm/string.hpp>
 #include <glog/logging.h>
 
+#include <sstream>
+
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <ctime>
+
+#include "pd_timing_level.h"
 #include "ascii_string.h"
 #include "allocator.h"
 #include "segment.h"
@@ -400,6 +411,171 @@ FinalizeDecision DetermineFinalizeDecision(
         slice_size += slice.size;
     }
     return slice_size;
+}
+
+[[nodiscard]] static uint64_t DurationUsBetween(
+    std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+            .count());
+}
+
+// Batch-write timing records, kept in the process and handed out by pd_timing_drain() (not glog, not stderr, no files).
+//
+// Kept only when MC_PD_TIMING is not "0" and PD_DIAG_LEVEL is level 3 (pd_timing_level.h).
+// The calling thread formats the record (one JSON object and a newline) and puts it into a bounded ring (16384 slots);
+// a full ring drops the record and counts it. There is no thread of its own: whoever loaded the library calls
+// pd_timing_drain() (the P/D diagnostics' node filter does so once a second from its timer thread), which copies the
+// oldest whole records into the caller's buffer and frees their slots. Every minute, at the end of a drain call, an
+// mc_timing_stats record carries written (records handed out so far), dropped and queue_max. All state is plain data with
+// static initialisers: there is no static object with a destructor, and the records still in the ring are lost at exit.
+// pthread_atfork: prepare locks the ring, the parent unlocks it, the child re-initialises the lock and empties the ring.
+namespace {
+
+// Compile-time overrides for tests only (a smaller ring, a shorter stats interval); the values below are the defaults.
+#ifndef MC_PD_TIMING_STATS_SECONDS
+#define MC_PD_TIMING_STATS_SECONDS 60
+#endif
+#ifndef MC_PD_TIMING_SLOTS
+#define MC_PD_TIMING_SLOTS 16384
+#endif
+
+constexpr size_t kPdSlots = MC_PD_TIMING_SLOTS;
+constexpr size_t kPdSlotBytes = 640;
+
+struct PdSlot {
+    uint32_t len;
+    char data[kPdSlotBytes];
+};
+
+struct PdState {
+    pthread_mutex_t mu;
+    PdSlot* ring;        // calloc'ed on first use, never freed
+    size_t head;         // oldest slot
+    size_t count;
+    uint64_t written;    // records handed out by pd_timing_drain
+    uint64_t dropped;
+    uint64_t queue_max;
+    int64_t last_stats;  // monotonic ns of the last mc_timing_stats record (0: the first drain call sets it)
+    int enabled;         // -1 not decided, 0 off, 1 on
+};
+
+PdState g_pd = {PTHREAD_MUTEX_INITIALIZER, nullptr, 0, 0, 0, 0, 0, 0, -1};
+pthread_once_t g_pd_once = PTHREAD_ONCE_INIT;
+
+void PdAtforkPrepare() { pthread_mutex_lock(&g_pd.mu); }
+void PdAtforkParent() { pthread_mutex_unlock(&g_pd.mu); }
+void PdAtforkChild() {
+    pthread_mutex_init(&g_pd.mu, nullptr);
+    g_pd.head = 0;
+    g_pd.count = 0;
+    g_pd.written = 0;
+    g_pd.dropped = 0;
+    g_pd.queue_max = 0;
+    g_pd.last_stats = 0;
+}
+
+void PdInitOnce() {
+    const auto level = pd_timing::ParseDiagLevel(std::getenv("PD_DIAG_LEVEL"));
+    const bool on = pd_timing::ParseTimingSwitch(std::getenv("MC_PD_TIMING"));
+    g_pd.enabled = (on && level.level == 3) ? 1 : 0;
+    if (g_pd.enabled) {
+        g_pd.ring = static_cast<PdSlot*>(std::calloc(kPdSlots, sizeof(PdSlot)));
+        if (g_pd.ring == nullptr) g_pd.enabled = 0;
+    }
+    if (g_pd.enabled) pthread_atfork(PdAtforkPrepare, PdAtforkParent, PdAtforkChild);
+}
+
+int64_t PdWallNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+int64_t PdMonoNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+// Put one record (the JSON object, no newline) into the ring.
+void PdEnqueue(const char* json, int json_len) {
+    const bool fits = json_len > 0 && static_cast<size_t>(json_len) + 1 <= kPdSlotBytes;
+    pthread_mutex_lock(&g_pd.mu);
+    if (!fits || g_pd.count >= kPdSlots) {
+        ++g_pd.dropped;
+    } else {
+        PdSlot& s = g_pd.ring[(g_pd.head + g_pd.count) % kPdSlots];
+        std::memcpy(s.data, json, json_len);
+        s.data[json_len] = '\n';
+        s.len = static_cast<uint32_t>(json_len + 1);
+        ++g_pd.count;
+        if (g_pd.count > g_pd.queue_max) g_pd.queue_max = g_pd.count;
+    }
+    pthread_mutex_unlock(&g_pd.mu);
+}
+
+bool PdTimingOn() {
+    pthread_once(&g_pd_once, PdInitOnce);
+    return g_pd.enabled == 1;
+}
+
+// The record of a write rejected by the configuration check before phase 1: keys, bytes, no phases.
+void PdNotStarted(bool is_upsert, size_t keys, uint64_t bytes) {
+    if (!PdTimingOn()) return;
+    const int64_t wall = PdWallNs();
+    char json[kPdSlotBytes];
+    const int n = std::snprintf(
+        json, sizeof(json),
+        "{\"event\":\"%s\",\"version\":1,\"wall_ns\":%lld,\"pid\":%d,\"native_tid\":%ld,\"submitted_keys\":%zu,"
+        "\"submitted_bytes\":%llu,\"timing_scope\":\"prefer_same_node_not_started\",\"phase_status\":\"not_started\","
+        "\"status\":\"error\",\"complete\":false}",
+        is_upsert ? "mc_batch_upsert" : "mc_batch_put", static_cast<long long>(wall), static_cast<int>(getpid()),
+        static_cast<long>(syscall(SYS_gettid)), keys, static_cast<unsigned long long>(bytes));
+    if (n > 0 && static_cast<size_t>(n) < sizeof(json)) PdEnqueue(json, n);
+}
+
+}  // namespace
+
+// Copies the oldest whole records in the ring (each one JSON object and a newline) into buf, at most cap bytes, and
+// frees their slots; every MC_PD_TIMING_STATS_SECONDS an mc_timing_stats record follows them. Returns the number of
+// bytes written: 0 when there is nothing (or the records are off), -1 when buf is null. A record is never split, so a
+// cap of 640 bytes or more always makes progress. Holds the ring's lock only for the copy; never blocks otherwise.
+extern "C" __attribute__((visibility("default"))) ssize_t pd_timing_drain(char* buf, size_t cap) {
+    if (buf == nullptr) return -1;
+    if (!PdTimingOn()) return 0;
+    const int64_t mono = PdMonoNs();
+    size_t used = 0;
+    pthread_mutex_lock(&g_pd.mu);
+    while (g_pd.count > 0) {
+        const PdSlot& s = g_pd.ring[g_pd.head];
+        if (used + s.len > cap) break;
+        std::memcpy(buf + used, s.data, s.len);
+        used += s.len;
+        g_pd.head = (g_pd.head + 1) % kPdSlots;
+        --g_pd.count;
+        ++g_pd.written;
+    }
+    if (g_pd.last_stats == 0) {
+        g_pd.last_stats = mono;
+    } else if (mono - g_pd.last_stats >= static_cast<int64_t>(MC_PD_TIMING_STATS_SECONDS) * 1000000000) {
+        char line[192];
+        const int n = std::snprintf(line, sizeof(line),
+                                    "{\"event\":\"mc_timing_stats\",\"version\":1,\"wall_ns\":%lld,\"pid\":%d,"
+                                    "\"written\":%llu,\"dropped\":%llu,\"queue_max\":%llu}\n",
+                                    static_cast<long long>(PdWallNs()), static_cast<int>(getpid()),
+                                    static_cast<unsigned long long>(g_pd.written),
+                                    static_cast<unsigned long long>(g_pd.dropped),
+                                    static_cast<unsigned long long>(g_pd.queue_max));
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line) && used + n <= cap) {
+            std::memcpy(buf + used, line, n);
+            used += n;
+            g_pd.last_stats = mono;
+        }
+    }
+    pthread_mutex_unlock(&g_pd.mu);
+    return static_cast<ssize_t>(used);
 }
 
 Client::Client(const std::string& local_hostname,
@@ -2215,20 +2391,40 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            uint64_t total_bytes = 0;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                for (const auto& slice : batched_slices[i]) {
+                    total_bytes += slice.size;
+                }
+            }
+            PdNotStarted(true, keys.size(), total_bytes);
             return std::vector<tl::expected<void, ErrorCode>>(
                 keys.size(), tl::unexpected(*err));
         }
+        const auto batch_begin = std::chrono::steady_clock::now();
         StartBatchUpsert(ops, client_cfg);
         StageWriteBuffersForRemoteReplicas(ops, stager);
-        return BatchWriteWhenPreferSameNode(ops, true);
+        const auto after_start_batch_put = std::chrono::steady_clock::now();
+        return BatchWriteWhenPreferSameNode(ops, true, batch_begin,
+                                            after_start_batch_put);
     }
 
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        for (const auto& slice : batched_slices[i]) {
+            total_bytes += slice.size;
+        }
+    }
+    const auto batch_begin = std::chrono::steady_clock::now();
     StartBatchUpsert(ops, client_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
+    const auto after_start_batch_put = std::chrono::steady_clock::now();
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops);
+    const auto after_submit_transfers = std::chrono::steady_clock::now();
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
+    const auto after_wait_transfers = std::chrono::steady_clock::now();
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -2237,7 +2433,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     FinalizeBatchUpsert(ops);
-    return CollectResults(ops);
+    const auto batch_end = std::chrono::steady_clock::now();
+    size_t failed_keys = 0;
+    auto results = CollectResults(ops, failed_keys);
+    LogBatchWriteTiming(results.size(), true, total_bytes, failed_keys,
+                        batch_begin, after_start_batch_put,
+                        after_start_batch_put, after_submit_transfers,
+                        after_wait_transfers, batch_end, "normal_full");
+    return results;
 }
 
 // TODO: `client.cpp` is too long, consider split it into multiple files
@@ -3234,9 +3437,10 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
-    const std::vector<PutOperation>& ops) {
+    const std::vector<PutOperation>& ops, size_t& failed_keys) {
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(ops.size());
+    failed_keys = 0;
 
     int no_available_handle_count = 0;
     for (const auto& op : ops) {
@@ -3252,6 +3456,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
                 results.back() = {};
                 continue;
             }
+            ++failed_keys;
             if (op.result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
                 no_available_handle_count++;
             } else {
@@ -3272,6 +3477,53 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     }
 
     return results;
+}
+
+// The original signature stays exported, so that the library only adds names and never removes one; no caller in
+// this file uses it.
+std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
+    const std::vector<PutOperation>& ops) {
+    size_t failed_keys = 0;
+    return CollectResults(ops, failed_keys);
+}
+
+void Client::LogBatchWriteTiming(
+    size_t keys, bool is_upsert, uint64_t total_bytes, size_t failed_keys,
+    std::chrono::steady_clock::time_point batch_begin,
+    std::chrono::steady_clock::time_point after_start_batch_put,
+    std::chrono::steady_clock::time_point submit_begin,
+    std::chrono::steady_clock::time_point after_submit_transfers,
+    std::chrono::steady_clock::time_point after_wait_transfers,
+    std::chrono::steady_clock::time_point batch_end,
+    const char* timing_scope) const {
+    if (!PdTimingOn()) return;
+    // Unknown start (the original-signature BatchWriteWhenPreferSameNode): no phase1 and no total, complete=false.
+    // The fields are left out rather than written as 0, so that a reader finds them missing.
+    const bool start_known =
+        batch_begin != std::chrono::steady_clock::time_point::min() &&
+        after_start_batch_put != std::chrono::steady_clock::time_point::min();
+    const int64_t wall = PdWallNs();  // inside the call, after batch_end: within the caller's [start, end]
+    char phase1[64] = "", total[48] = "";
+    if (start_known) {
+        std::snprintf(phase1, sizeof(phase1), ",\"phase1_start_batch_put_us\":%llu",
+                      static_cast<unsigned long long>(DurationUsBetween(batch_begin, after_start_batch_put)));
+        std::snprintf(total, sizeof(total), ",\"total_us\":%llu",
+                      static_cast<unsigned long long>(DurationUsBetween(batch_begin, batch_end)));
+    }
+    char json[kPdSlotBytes];
+    const int n = std::snprintf(
+        json, sizeof(json),
+        "{\"event\":\"%s\",\"version\":1,\"wall_ns\":%lld,\"pid\":%d,\"native_tid\":%ld,\"submitted_keys\":%zu,"
+        "\"submitted_bytes\":%llu%s,\"phase2_submit_transfers_us\":%llu,\"phase3_wait_transfers_us\":%llu,"
+        "\"phase4_finalize_batch_put_us\":%llu%s,\"timing_scope\":\"%s\",\"status\":\"%s\",\"complete\":%s,"
+        "\"failed_keys\":%zu}",
+        is_upsert ? "mc_batch_upsert" : "mc_batch_put", static_cast<long long>(wall), static_cast<int>(getpid()),
+        static_cast<long>(syscall(SYS_gettid)), keys, static_cast<unsigned long long>(total_bytes), phase1,
+        static_cast<unsigned long long>(DurationUsBetween(submit_begin, after_submit_transfers)),
+        static_cast<unsigned long long>(DurationUsBetween(after_submit_transfers, after_wait_transfers)),
+        static_cast<unsigned long long>(DurationUsBetween(after_wait_transfers, batch_end)), total, timing_scope,
+        failed_keys == 0 ? "ok" : "error", start_known ? "true" : "false", failed_keys);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(json)) PdEnqueue(json, n);
 }
 
 void Client::StageWriteBuffersForRemoteReplicas(
@@ -3297,8 +3549,19 @@ void Client::StageWriteBuffersForRemoteReplicas(
     }
 }
 
+// The original signature stays exported (see CollectResults). The two time points its callers take before the call
+// are not known here: they are passed as time_point::min(), and the timing line then has no phase1 and no total.
 std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
     std::vector<PutOperation>& ops, bool is_upsert) {
+    return BatchWriteWhenPreferSameNode(
+        ops, is_upsert, std::chrono::steady_clock::time_point::min(),
+        std::chrono::steady_clock::time_point::min());
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
+    std::vector<PutOperation>& ops, bool is_upsert,
+    std::chrono::steady_clock::time_point batch_begin,
+    std::chrono::steady_clock::time_point after_start_batch_put) {
     auto t0 = std::chrono::steady_clock::now();
     std::unordered_map<std::string, PutOperation> seg_to_ops{};
     for (auto& op : ops) {
@@ -3361,7 +3624,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
                     << " transfers for key " << merged_ops.back().key;
         }
     }
+    const auto after_submit_transfers = std::chrono::steady_clock::now();
     WaitForTransfers(merged_ops);
+    const auto after_wait_transfers = std::chrono::steady_clock::now();
     for (auto& op : merged_ops) {
         auto& memory_descriptor = op.replicas[0].get_memory_descriptor();
         auto& buffer_descriptor = memory_descriptor.buffer_descriptor;
@@ -3399,7 +3664,21 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
     } else {
         FinalizeBatchPut(ops);
     }
-    return CollectResults(ops);
+    const auto batch_end = std::chrono::steady_clock::now();
+
+    uint64_t total_bytes = 0;
+    for (const auto& op : ops) {
+        for (const auto& slice : op.slices) {
+            total_bytes += slice.size;
+        }
+    }
+    size_t failed_keys = 0;
+    auto results = CollectResults(ops, failed_keys);
+    LogBatchWriteTiming(results.size(), is_upsert, total_bytes, failed_keys,
+                        batch_begin, after_start_batch_put, t0,
+                        after_submit_transfers, after_wait_transfers, batch_end,
+                        "prefer_same_node_full");
+    return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
@@ -3421,20 +3700,42 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            uint64_t total_bytes = 0;
+            for (const auto& op : ops) {
+                for (const auto& slice : op.slices) {
+                    total_bytes += slice.size;
+                }
+            }
+            PdNotStarted(false, keys.size(), total_bytes);
             return std::vector<tl::expected<void, ErrorCode>>(
                 keys.size(), tl::unexpected(*err));
         }
+        const auto prefer_begin = std::chrono::steady_clock::now();
         StartBatchPut(ops, client_cfg);
         StageWriteBuffersForRemoteReplicas(ops, stager);
-        return BatchWriteWhenPreferSameNode(ops, false);
+        const auto after_start_batch_put = std::chrono::steady_clock::now();
+        return BatchWriteWhenPreferSameNode(ops, false, prefer_begin,
+                                            after_start_batch_put);
     }
+
+    uint64_t total_bytes = 0;
+    for (const auto& op : ops) {
+        for (const auto& slice : op.slices) {
+            total_bytes += slice.size;
+        }
+    }
+
+    const auto batch_begin = std::chrono::steady_clock::now();
     StartBatchPut(ops, client_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
+    const auto after_start_batch_put = std::chrono::steady_clock::now();
 
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops);
+    const auto after_submit_transfers = std::chrono::steady_clock::now();
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
+    const auto after_wait_transfers = std::chrono::steady_clock::now();
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -3443,7 +3744,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    const auto batch_end = std::chrono::steady_clock::now();
+
+    size_t failed_keys = 0;
+    auto results = CollectResults(ops, failed_keys);
+    LogBatchWriteTiming(results.size(), false, total_bytes, failed_keys,
+                        batch_begin, after_start_batch_put,
+                        after_start_batch_put, after_submit_transfers,
+                        after_wait_transfers, batch_end, "normal_full");
+
+    return results;
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
