@@ -48,6 +48,7 @@
 #include "crc_checksum.h"
 #include "environ.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "pd_batch_write_timing.h"
 
 namespace mooncake {
 
@@ -2215,20 +2216,27 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            pd_timing::RecordNotStarted(ops, true);
             return std::vector<tl::expected<void, ErrorCode>>(
                 keys.size(), tl::unexpected(*err));
         }
+        pd_timing::BatchWrite pd_write(ops, true, pd_timing::kPreferSameNode);
         StartBatchUpsert(ops, client_cfg);
         StageWriteBuffersForRemoteReplicas(ops, stager);
+        pd_timing::Mark pd_after_start(pd_timing::kAfterStart);
         return BatchWriteWhenPreferSameNode(ops, true);
     }
 
+    pd_timing::BatchWrite pd_write(ops, true, pd_timing::kNormal);
     StartBatchUpsert(ops, client_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
+    pd_timing::Mark pd_after_start(pd_timing::kAfterStart);
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops);
+    pd_timing::Mark pd_after_submit(pd_timing::kAfterSubmit);
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
+    pd_timing::Mark pd_after_wait(pd_timing::kAfterWait);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -2237,6 +2245,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     FinalizeBatchUpsert(ops);
+    pd_timing::Mark pd_end(pd_timing::kEnd);
     return CollectResults(ops);
 }
 
@@ -3300,6 +3309,7 @@ void Client::StageWriteBuffersForRemoteReplicas(
 std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
     std::vector<PutOperation>& ops, bool is_upsert) {
     auto t0 = std::chrono::steady_clock::now();
+    pd_timing::PreferSameNodeSubmit pd_submit(ops, is_upsert);
     std::unordered_map<std::string, PutOperation> seg_to_ops{};
     for (auto& op : ops) {
         if (op.IsResolved()) {
@@ -3361,7 +3371,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
                     << " transfers for key " << merged_ops.back().key;
         }
     }
+    pd_timing::Mark pd_after_submit(pd_timing::kAfterSubmit);
     WaitForTransfers(merged_ops);
+    pd_timing::Mark pd_after_wait(pd_timing::kAfterWait);
     for (auto& op : merged_ops) {
         auto& memory_descriptor = op.replicas[0].get_memory_descriptor();
         auto& buffer_descriptor = memory_descriptor.buffer_descriptor;
@@ -3399,6 +3411,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
     } else {
         FinalizeBatchPut(ops);
     }
+    pd_timing::Mark pd_end(pd_timing::kEnd);
     return CollectResults(ops);
 }
 
@@ -3421,20 +3434,27 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            pd_timing::RecordNotStarted(ops, false);
             return std::vector<tl::expected<void, ErrorCode>>(
                 keys.size(), tl::unexpected(*err));
         }
+        pd_timing::BatchWrite pd_write(ops, false, pd_timing::kPreferSameNode);
         StartBatchPut(ops, client_cfg);
         StageWriteBuffersForRemoteReplicas(ops, stager);
+        pd_timing::Mark pd_after_start(pd_timing::kAfterStart);
         return BatchWriteWhenPreferSameNode(ops, false);
     }
+    pd_timing::BatchWrite pd_write(ops, false, pd_timing::kNormal);
     StartBatchPut(ops, client_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
+    pd_timing::Mark pd_after_start(pd_timing::kAfterStart);
 
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops);
+    pd_timing::Mark pd_after_submit(pd_timing::kAfterSubmit);
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
+    pd_timing::Mark pd_after_wait(pd_timing::kAfterWait);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -3443,6 +3463,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
+    pd_timing::Mark pd_end(pd_timing::kEnd);
     return CollectResults(ops);
 }
 
